@@ -53,13 +53,14 @@ use tket::hugr::llvm::{
 use tket::hugr::ops::DataflowParent;
 use tket::hugr::{Hugr, HugrView, Node};
 use tket::llvm::rotation::RotationCodegenExtension;
-use tket_qsystem::QSystemPass;
+use tket::passes::ComposablePass;
 use tket_qsystem::llvm::array_utils::ArrayLowering;
 use tket_qsystem::llvm::futures::FuturesCodegenExtension;
 use tket_qsystem::llvm::{
     debug::DebugCodegenExtension, prelude::QISPreludeCodegen, qsystem::QSystemCodegenExtension,
     random::RandomCodegenExtension, result::ResultsCodegenExtension, utils::UtilsCodegenExtension,
 };
+use tket_qsystem::{QSystemPass, QSystemPlatform};
 
 // Import read_hugr_envelope from utils module
 use crate::utils::read_hugr_envelope;
@@ -82,6 +83,14 @@ pub struct CompileArgs {
     pub target_triple: Option<String>,
     /// Optimization level
     pub opt_level: OptimizationLevel,
+    /// Target `QSystem` platform for lowering and codegen.
+    ///
+    /// PECOS targets the Quantinuum Helios QIS runtime (the Selene Helios
+    /// plugin), so this defaults to [`QSystemPlatform::Helios`]. Set it
+    /// explicitly to select another supported platform such as
+    /// [`QSystemPlatform::Sol`]; unsupported platforms are rejected with a
+    /// clear error when compilation starts.
+    pub platform: QSystemPlatform,
 }
 
 impl Default for CompileArgs {
@@ -92,7 +101,25 @@ impl Default for CompileArgs {
             save_hugr: None,
             target_triple: None,
             opt_level: OptimizationLevel::Default,
+            // PECOS targets the Selene Helios QIS runtime by default.
+            platform: QSystemPlatform::Helios,
         }
+    }
+}
+
+/// Reject `QSystem` platforms that PECOS has not wired through its QIS pipeline.
+///
+/// [`QSystemPlatform`] is `#[non_exhaustive]`; fail loudly on any future variant
+/// rather than silently lowering for a platform PECOS has not validated
+/// end-to-end (codegen extensions + Selene runtime).
+fn ensure_supported_platform(platform: QSystemPlatform) -> Result<()> {
+    match platform {
+        QSystemPlatform::Helios | QSystemPlatform::Sol => Ok(()),
+        other => Err(anyhow!(
+            "Unsupported QSystem platform {other:?}: pecos-hugr-qis supports Helios and Sol. \
+             Wire a newer tket-qsystem platform through the QIS codegen and Selene runtime \
+             before selecting it."
+        )),
     }
 }
 
@@ -100,13 +127,13 @@ impl Default for CompileArgs {
 ///
 /// Note: `QSystemPass` internally calls `inline_constant_functions` when the
 /// `llvm` feature is enabled, so we don't need to call it separately.
-fn process_hugr(hugr: &mut Hugr) -> Result<()> {
-    QSystemPass::default().run(hugr)?;
+fn process_hugr(hugr: &mut Hugr, platform: QSystemPlatform) -> Result<()> {
+    QSystemPass::defaults(platform).run(hugr)?;
     Ok(())
 }
 
 /// Build codegen extensions for LLVM generation
-fn codegen_extensions() -> CodegenExtsMap<'static, Hugr> {
+fn codegen_extensions(platform: QSystemPlatform) -> CodegenExtsMap<'static, Hugr> {
     use crate::array::SeleneHeapArrayCodegen;
     let pcg = QISPreludeCodegen;
 
@@ -120,7 +147,7 @@ fn codegen_extensions() -> CodegenExtsMap<'static, Hugr> {
         .add_default_static_array_extensions()
         .add_default_borrow_array_extensions(pcg.clone())
         .add_extension(FuturesCodegenExtension)
-        .add_extension(QSystemCodegenExtension::from(pcg.clone()))
+        .add_extension(QSystemCodegenExtension::new(platform, pcg.clone()))
         .add_extension(RandomCodegenExtension)
         .add_extension(ResultsCodegenExtension::new(
             SeleneHeapArrayCodegen::LOWERING,
@@ -192,7 +219,7 @@ fn get_module_with_std_exts<'c>(
     namer: Rc<Namer>,
     hugr: &'c mut Hugr,
 ) -> Result<Module<'c>> {
-    process_hugr(hugr)?;
+    process_hugr(hugr, args.platform)?;
 
     if let Some(filename) = &args.save_hugr {
         let file = fs::File::create(filename)?;
@@ -204,7 +231,7 @@ fn get_module_with_std_exts<'c>(
         namer,
         hugr,
         &args.name,
-        Rc::new(codegen_extensions()),
+        Rc::new(codegen_extensions(args.platform)),
     )
 }
 
@@ -331,6 +358,9 @@ fn compile<'c, 'hugr: 'c>(
     ctx: &'c Context,
     hugr: &'hugr mut Hugr,
 ) -> Result<Module<'c>> {
+    // Fail fast before any expensive work if the platform is unsupported.
+    ensure_supported_platform(args.platform)?;
+
     log::debug!("starting primary compilation");
     let namer = Rc::new(Namer::new("__hugr__.", true));
 
@@ -494,7 +524,9 @@ pub fn compile_hugr_bytes_to_bitcode_with_options(
     let module = compile(args, &context, &mut hugr)
         .map_err(|e| PecosError::Generic(format!("Compilation failed: {e}")))?;
 
-    // Write to memory buffer and get bitcode
+    // Write to memory buffer and get bitcode. `as_slice()` includes LLVM's
+    // trailing C-string NUL, which is not part of the bitcode stream.
     let buffer = module.write_bitcode_to_memory();
-    Ok(buffer.as_slice().to_vec())
+    let bitcode = buffer.as_slice();
+    Ok(bitcode[..bitcode.len().saturating_sub(1)].to_vec())
 }
